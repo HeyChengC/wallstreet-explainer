@@ -3,7 +3,7 @@
 
 <h1>wallstreet-explainer</h1>
 
-<p>让 AI 做华尔街风格的财经、科技解读短片：真实的新闻和画面，金色大数字，深蓝织物底，镜头一直在走。</p>
+<p>给一个选题或者一段真人口播，让 AI 做出一条财经、科技解读短片。横屏 16:9 和竖屏 9:16 都能出，新闻原文、实拍片段和数据图表自动配齐。</p>
 
 <p>
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-2.7.1-B45309?style=flat-square" alt="Version 2.7.1"></a>
