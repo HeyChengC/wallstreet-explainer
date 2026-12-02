@@ -1,12 +1,5 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.png">
-  <img alt="wallstreet-explainer" src="docs/assets/banner-light.png" width="100%">
-</picture>
-
-<br>
 
 <h1>wallstreet-explainer</h1>
 
