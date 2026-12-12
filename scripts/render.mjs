@@ -45,6 +45,9 @@ function pickEncoder(ff) {
 async function grabber(p) {
   try {
     const s = await p.context().newCDPSession(p);
+    // CDP 截图不认 Playwright 的 deviceScaleFactor（实测 1.5 倍只截出 1280×720），在这条截图通道上再设一次
+    const d = await p.evaluate(() => devicePixelRatio), v = p.viewportSize();
+    if (d !== 1 && v) await s.send('Emulation.setDeviceMetricsOverride', {width: v.width, height: v.height, deviceScaleFactor: d, mobile: false});
     return async ({type = 'jpeg', quality = 90} = {}) => Buffer.from((await s.send('Page.captureScreenshot', type === 'png' ? {format: 'png', optimizeForSpeed: true} : {format: 'jpeg', quality})).data, 'base64');
   } catch { return o => p.screenshot(o); }
 }
