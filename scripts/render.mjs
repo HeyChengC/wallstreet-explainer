@@ -11,12 +11,43 @@
 // 页面要求：seek 是确定的（同一个 t 永远画出同一帧，不依赖播放时间、不用 CSS 动画），并且 await 图片解码与字体。
 // ffmpeg：PATH 里的 ffmpeg，或环境变量 FFMPEG，或 scripts/local.json 的 ffmpeg。没装 Playwright 自带的 Chromium 时自动改用本机 Edge。
 import fs from 'node:fs/promises'; import path from 'node:path'; import http from 'node:http';
-import {spawn} from 'node:child_process'; import {once} from 'node:events';
+import {spawn, spawnSync} from 'node:child_process'; import {once} from 'node:events';
 import {createRequire} from 'node:module'; import fsSync from 'node:fs'; import {fileURLToPath} from 'node:url';
 import {stub} from './timeline_stub.mjs';
 
 const arg = k => { const i = process.argv.indexOf(k); return i >= 0 ? process.argv[i + 1] : null; };
 const has = k => process.argv.includes(k);
+
+// ── 加速（2026-12-12）：浏览器优先用显卡画、视频优先用显卡压；哪一步用不了就自动退回 CPU，画面一样，只是慢 ──
+// 环境变量：RENDER_GPU=0 浏览器不用显卡；RENDER_GPU=high 双显卡笔记本强制用独显（WebGL/3D 重的片子可能更快；普通页面集显截图反而快）
+//           RENDER_ENC=libx264（或 h264_nvenc / h264_amf / h264_qsv / h264_videotoolbox）指定编码器，不自动试
+const GPU_ARGS = process.env.RENDER_GPU === '0' ? [] : ['--ignore-gpu-blocklist', '--enable-gpu', '--enable-gpu-rasterization', '--enable-unsafe-swiftshader',
+  ...(process.platform === 'win32' ? ['--use-angle=d3d11'] : process.platform === 'darwin' ? ['--use-angle=metal'] : []),
+  ...(process.env.RENDER_GPU === 'high' ? ['--force_high_performance_gpu'] : [])];
+// 同一个画质档（crf）在各编码器上的参数。实测（1080×1920，SSIM/PSNR）：nvenc -cq N 画质 ≥ libx264 -crf N；amf 要 qp = N-2 才追平
+function encArgs(enc, crf, preset = 'medium') {
+  const q = Number(crf);
+  if (enc === 'h264_nvenc') return ['-c:v', enc, '-preset', 'p5', '-tune', 'hq', '-rc', 'vbr', '-cq', String(q), '-b:v', '0', '-maxrate', '200M', '-bufsize', '400M', '-bf', '3', '-profile:v', 'high'];
+  if (enc === 'h264_amf') return ['-c:v', enc, '-quality', 'quality', '-rc', 'cqp', '-qp_i', String(q - 2), '-qp_p', String(q - 2), '-qp_b', String(q - 2)];
+  if (enc === 'h264_qsv') return ['-c:v', enc, '-preset', 'veryslow', '-global_quality', String(q - 2)];
+  if (enc === 'h264_videotoolbox') return ['-c:v', enc, '-q:v', String(Math.round(100 - 2 * q)), '-allow_sw', '0'];
+  return ['-c:v', 'libx264', '-preset', preset, '-crf', String(q)];
+}
+// 按 N卡 → A卡 → Intel核显 → Mac → CPU 的顺序，真的拿每个编码器压 8 帧试，压得出来才用（只看 ffmpeg -encoders 不可靠：没 N 卡的电脑也会列出 nvenc）。
+// 主进程试一次写进环境变量，各路子进程继承：每段编码器一样，才能无损拼接
+function pickEncoder(ff) {
+  if (process.env.RENDER_ENC) return process.env.RENDER_ENC;
+  const order = ['h264_nvenc', 'h264_amf', 'h264_qsv', ...(process.platform === 'darwin' ? ['h264_videotoolbox'] : [])];
+  const ok = e => spawnSync(ff, ['-v', 'error', '-f', 'lavfi', '-i', 'color=c=gray:s=640x360:r=30', '-frames:v', '8', ...encArgs(e, 18), '-pix_fmt', 'yuv420p', '-f', 'null', '-'], {stdio: 'ignore', timeout: 20000}).status === 0;
+  return (process.env.RENDER_ENC = order.find(ok) ?? 'libx264');
+}
+// 截帧直接走 CDP（同样的 JPEG 质量，少一层包装，实测快 10–25%）；拿不到 CDP 就退回 page.screenshot
+async function grabber(p) {
+  try {
+    const s = await p.context().newCDPSession(p);
+    return async ({type = 'jpeg', quality = 90} = {}) => Buffer.from((await s.send('Page.captureScreenshot', type === 'png' ? {format: 'png', optimizeForSpeed: true} : {format: 'jpeg', quality})).data, 'base64');
+  } catch { return o => p.screenshot(o); }
+}
 function loadPlaywright() {
   const here = path.dirname(fileURLToPath(import.meta.url)); let local = {};
   try { local = JSON.parse(fsSync.readFileSync(path.join(here, 'local.json'), 'utf8')); } catch {}
@@ -65,7 +96,7 @@ if (!worker) {
   await new Promise(r => server.listen(0, '127.0.0.1', r)); port = server.address().port;
 }
 async function page() {
-  const opt = {args: ['--force-color-profile=srgb', '--disable-lcd-text']};
+  const opt = {args: ['--force-color-profile=srgb', '--disable-lcd-text', ...GPU_ARGS]};
   let b; try { b = await chromium.launch(opt); } catch (e) { b = await chromium.launch({...opt, channel: 'msedge'}).catch(() => { throw e; }); }
   const p = await b.newPage({viewport: {width: VW, height: VH}}); const errs = [], warns = [];
   p.on('pageerror', e => errs.push(e.message));
@@ -164,16 +195,17 @@ if (has('--moves')) {
 }
 const fps = T.fps ?? 30, N = Math.ceil(T.duration * fps);
 if (worker) {
-  const [a, z] = worker.split(':').map(Number); const {b, p, errs} = await page();
-  const enc = spawn(FF, ['-v', 'error', '-y', '-f', 'image2pipe', '-vcodec', 'mjpeg', '-framerate', String(fps), '-i', 'pipe:0', '-c:v', 'libx264', '-preset', 'medium', '-threads', String(arg('--threads') ?? 4),   // 工作室规矩：ffmpeg 限 4 线程
-    '-crf', H >= 1080 ? '14' : '18', '-pix_fmt', 'yuv420p', '-r', String(fps), path.join(out, `seg_${H}_${a}.mp4`)], {stdio: ['pipe', 'ignore', 'inherit']});
-  for (let f = a; f < z; f++) { await p.evaluate(t => window.seek(t), f / fps); const buf = await p.screenshot({type: 'jpeg', quality: H >= 1080 ? 96 : 92}); if (!enc.stdin.write(buf)) await once(enc.stdin, 'drain'); }
+  const [a, z] = worker.split(':').map(Number); const {b, p, errs} = await page(); const grab = await grabber(p);
+  const enc = spawn(FF, ['-v', 'error', '-y', '-f', 'image2pipe', '-vcodec', 'mjpeg', '-framerate', String(fps), '-i', 'pipe:0', ...encArgs(pickEncoder(FF), H >= 1080 ? 14 : 18), '-threads', String(arg('--threads') ?? 4),   // 工作室规矩：ffmpeg 限 4 线程
+    '-pix_fmt', 'yuv420p', '-r', String(fps), path.join(out, `seg_${H}_${a}.mp4`)], {stdio: ['pipe', 'ignore', 'inherit']});
+  for (let f = a; f < z; f++) { await p.evaluate(t => window.seek(t), f / fps); const buf = await grab({type: 'jpeg', quality: H >= 1080 ? 96 : 92}); if (!enc.stdin.write(buf)) await once(enc.stdin, 'drain'); }
   enc.stdin.end(); await once(enc, 'exit'); await b.close(); if (errs.length) { console.error([...new Set(errs)].slice(0, 5)); process.exit(2); } process.exit(0);
 }
 if (!has('--video')) { console.log('用 --stills 或 --video'); server.close(); process.exit(1); }
 const RG = arg('--range'), F0 = RG ? Math.round(Number(RG.split(':')[0]) * fps) : 0, F1 = RG ? Math.min(N, Math.round(Number(RG.split(':')[1]) * fps)) : N;
 // 并发路数：每路一个浏览器页 + 一个 ffmpeg。1080p 一路开渲几秒内就多占约 2G（2026-11-05 实测：内存提交 85% → 95%，ffmpeg 限 4 线程也一样），开之前留够余量。16G 内存的机器默认 2 路
 const K = Number(arg('--workers') ?? 2), size = Math.ceil((F1 - F0) / K), starts = []; const t0 = Date.now();
+console.log(`编码器 ${pickEncoder(FF)}｜浏览器显卡 ${GPU_ARGS.length ? '开' : '关（RENDER_GPU=0）'}`);
 await Promise.all(Array.from({length: K}, (_, i) => { const a = F0 + i * size, z = Math.min(F1, a + size); if (a >= z) return null; starts.push(a);
   return new Promise((res, rej) => { const c = spawn(process.execPath, [fileURLToPath(import.meta.url), '--dir', here, '--page', PAGE, '--out', out, '--worker', `${a}:${z}`, '--port', String(port), '--h', String(H)], {stdio: 'inherit'}); c.on('exit', x => x === 0 ? res() : rej(new Error('worker ' + a))); }); }));
 starts.sort((a, b) => a - b);
